@@ -1,14 +1,14 @@
 cmake_minimum_required(VERSION 3.16)
 
-# Out-of-process image plugin host.
+# Out-of-process image plugin sandbox and its transfer benchmark.
 #
-# Three things live here, and only these three:
-#   imageplugin_runtime  static lib   client API (imageplugin/host.h impl) that
-#                                     spawns the sandbox and speaks the wire
-#                                     protocol to it
-#   ivplugin-host        executable   the sandbox: loads a plugin shared library
-#                                     and bridges the framed protocol
-#   ivplugin-bench       executable   transfer-path benchmark, EXCLUDE_FROM_ALL
+#   ivplugin-host   executable   loads a plugin shared library and bridges the
+#                                framed protocol from imageplugin/process.h
+#   ivplugin-bench  executable   transfer-path benchmark, EXCLUDE_FROM_ALL
+#
+# The application-side half of the protocol (ImagePluginClient and the host.h
+# implementation) is a separate, public repository: ivplugin-client. It also owns
+# plugin_wire_ext.h, which this sandbox includes - one definition, both ends.
 #
 # Standalone build:
 #   git submodule update --init --recursive
@@ -16,8 +16,8 @@ cmake_minimum_required(VERSION 3.16)
 #   cmake --build build --config Release
 #
 # ImageViewer consumes this repo as a submodule (ImageViewApp/plugins/
-# ivplugin-host), keeps the target names, and points IVPLUGIN_SDK_DIR at its own
-# image-plugin-sdk checkout so both repositories share one SDK copy.
+# ivplugin-host), keeps the target names, and points IVPLUGIN_SDK_DIR /
+# IVPLUGIN_CLIENT_DIR at its own checkouts so nothing is cloned twice.
 
 project(ivplugin-host VERSION 1.0.0 LANGUAGES C CXX)
 
@@ -36,13 +36,11 @@ endif()
 option(IVPLUGIN_BUILD_SANDBOX "Build the ivplugin-host sandbox executable" ON)
 option(IVPLUGIN_BUILD_BENCH "Build the ivplugin-bench diagnostic tool" ON)
 
-# Overridden by ImageViewer so the two trees never carry two header copies of the
-# same ABI. A plain variable, not a cache entry: a consumer that already set it
-# in its own scope keeps its path, and -DIVPLUGIN_SDK_DIR=... still works.
+# A plain variable, not a cache entry: a consumer that already set it in its own
+# scope keeps its path, and -DIVPLUGIN_SDK_DIR=... still works.
 if(NOT DEFINED IVPLUGIN_SDK_DIR)
     set(IVPLUGIN_SDK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/image-plugin-sdk)
 endif()
-
 if(NOT EXISTS "${IVPLUGIN_SDK_DIR}/CMakeLists.txt")
     message(FATAL_ERROR
         "image-plugin-sdk not found at ${IVPLUGIN_SDK_DIR}. Run "
@@ -56,17 +54,17 @@ if(NOT TARGET ImagePluginSdk)
         ${CMAKE_CURRENT_BINARY_DIR}/image-plugin-sdk EXCLUDE_FROM_ALL)
 endif()
 
-# ---- Runtime library -------------------------------------------------------
-# imageplugin_client.cpp is the app-facing API, imageplugin_host.cpp owns the
-# sandbox process and the pipe plumbing. Logging goes through ivplugin_log.h:
-# LOGI/LOGE resolve to the consumer's log.h when IVPLUGIN_USE_EXTERNAL_LOG is
-# defined, otherwise to stderr.
-add_library(imageplugin_runtime STATIC
-    runtime/imageplugin_client.cpp
-    runtime/imageplugin_host.cpp)
-target_link_libraries(imageplugin_runtime PUBLIC ImagePluginSdk)
-target_include_directories(imageplugin_runtime PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# Client repo: single definition of plugin_wire_ext.h, and the
+# imageplugin_runtime library the benchmark links.
+if(NOT DEFINED IVPLUGIN_CLIENT_DIR)
+    set(IVPLUGIN_CLIENT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ivplugin-client)
+endif()
+if(NOT EXISTS "${IVPLUGIN_CLIENT_DIR}/include/plugin_wire_ext.h")
+    message(FATAL_ERROR
+        "ivplugin-client not found at ${IVPLUGIN_CLIENT_DIR}. Run "
+        "'git submodule update --init --recursive' or pass "
+        "-DIVPLUGIN_CLIENT_DIR=<path-to-ivplugin-client>.")
+endif()
 
 # ---- Sandbox executable ----------------------------------------------------
 # The client spawns it by file name (ivplugin-host[.exe]) from the application
@@ -75,7 +73,7 @@ if(IVPLUGIN_BUILD_SANDBOX)
     add_executable(ivplugin-host sandbox/ivplugin_host.cpp)
     target_link_libraries(ivplugin-host PRIVATE ImagePluginSdk)
     target_include_directories(ivplugin-host PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        ${IVPLUGIN_CLIENT_DIR}/include)
     if(UNIX)
         target_link_libraries(ivplugin-host PRIVATE ${CMAKE_DL_LIBS})
     endif()
@@ -87,8 +85,13 @@ endif()
 # ---- Transfer benchmark ----------------------------------------------------
 # Diagnostic only: measures the host <-> sandbox transfer cost, which the GUI
 # cannot show (a batch job folds pipe, copy and PCIe costs into one number).
-# Never part of a default build.
+# Never part of a default build. It drives the real client, so it needs
+# imageplugin_runtime - provided by a consumer when it already added the client.
 if(IVPLUGIN_BUILD_BENCH)
+    if(NOT TARGET imageplugin_runtime)
+        add_subdirectory(${IVPLUGIN_CLIENT_DIR}
+            ${CMAKE_CURRENT_BINARY_DIR}/ivplugin-client EXCLUDE_FROM_ALL)
+    endif()
     add_executable(ivplugin-bench bench/ivplugin_bench.cpp)
     set_target_properties(ivplugin-bench PROPERTIES EXCLUDE_FROM_ALL TRUE)
     target_link_libraries(ivplugin-bench PRIVATE imageplugin_runtime)
