@@ -7,8 +7,10 @@ cmake_minimum_required(VERSION 3.16)
 #   ivplugin-bench  executable   transfer-path benchmark, EXCLUDE_FROM_ALL
 #
 # The application-side half of the protocol (ImagePluginClient and the host.h
-# implementation) is a separate, public repository: ivplugin-client. It also owns
-# plugin_wire_ext.h, which this sandbox includes - one definition, both ends.
+# implementation) is a separate, public repository: ivplugin-client. The sandbox
+# does not depend on it: the negotiated transport bits come from the contract
+# (<imageplugin/wire_ext.h>), so this executable compiles against the SDK alone.
+# Only the optional benchmark pulls the client runtime in.
 #
 # Standalone build:
 #   git submodule update --init --recursive
@@ -54,16 +56,28 @@ if(NOT TARGET ImagePluginSdk)
         ${CMAKE_CURRENT_BINARY_DIR}/image-plugin-sdk EXCLUDE_FROM_ALL)
 endif()
 
-# Client repo: single definition of plugin_wire_ext.h, and the
-# imageplugin_runtime library the benchmark links.
-if(NOT DEFINED IVPLUGIN_CLIENT_DIR)
-    set(IVPLUGIN_CLIENT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ivplugin-client)
-endif()
-if(NOT EXISTS "${IVPLUGIN_CLIENT_DIR}/include/plugin_wire_ext.h")
-    message(FATAL_ERROR
-        "ivplugin-client not found at ${IVPLUGIN_CLIENT_DIR}. Run "
-        "'git submodule update --init --recursive' or pass "
-        "-DIVPLUGIN_CLIENT_DIR=<path-to-ivplugin-client>.")
+# ---- Transfer benchmark ----------------------------------------------------
+# Diagnostic only: measures the host <-> sandbox transfer cost, which the GUI
+# cannot show (a batch job folds pipe, copy and PCIe costs into one number).
+# Never part of a default build. It drives the real client runtime, which is the
+# one and only reason this repository would need ivplugin-client: a consumer that
+# already added it (ImageViewer) passes IVPLUGIN_CLIENT_DIR or provides the
+# imageplugin_runtime target, a standalone build must point at its own checkout.
+if(IVPLUGIN_BUILD_BENCH)
+    if(NOT TARGET imageplugin_runtime)
+        if(NOT IVPLUGIN_CLIENT_DIR)
+            message(FATAL_ERROR
+                "ivplugin-bench needs the client runtime but ivplugin-client was "
+                "not provided. Pass -DIVPLUGIN_CLIENT_DIR=<path-to-ivplugin-client>, "
+                "or configure with -DIVPLUGIN_BUILD_BENCH=OFF to build the sandbox "
+                "only.")
+        endif()
+        add_subdirectory(${IVPLUGIN_CLIENT_DIR}
+            ${CMAKE_CURRENT_BINARY_DIR}/ivplugin-client EXCLUDE_FROM_ALL)
+    endif()
+    add_executable(ivplugin-bench bench/ivplugin_bench.cpp)
+    set_target_properties(ivplugin-bench PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    target_link_libraries(ivplugin-bench PRIVATE imageplugin_runtime)
 endif()
 
 # ---- Sandbox executable ----------------------------------------------------
@@ -72,8 +86,6 @@ endif()
 if(IVPLUGIN_BUILD_SANDBOX)
     add_executable(ivplugin-host sandbox/ivplugin_host.cpp)
     target_link_libraries(ivplugin-host PRIVATE ImagePluginSdk)
-    target_include_directories(ivplugin-host PRIVATE
-        ${IVPLUGIN_CLIENT_DIR}/include)
     if(UNIX)
         target_link_libraries(ivplugin-host PRIVATE ${CMAKE_DL_LIBS})
     endif()
@@ -82,17 +94,3 @@ if(IVPLUGIN_BUILD_SANDBOX)
     endif()
 endif()
 
-# ---- Transfer benchmark ----------------------------------------------------
-# Diagnostic only: measures the host <-> sandbox transfer cost, which the GUI
-# cannot show (a batch job folds pipe, copy and PCIe costs into one number).
-# Never part of a default build. It drives the real client, so it needs
-# imageplugin_runtime - provided by a consumer when it already added the client.
-if(IVPLUGIN_BUILD_BENCH)
-    if(NOT TARGET imageplugin_runtime)
-        add_subdirectory(${IVPLUGIN_CLIENT_DIR}
-            ${CMAKE_CURRENT_BINARY_DIR}/ivplugin-client EXCLUDE_FROM_ALL)
-    endif()
-    add_executable(ivplugin-bench bench/ivplugin_bench.cpp)
-    set_target_properties(ivplugin-bench PROPERTIES EXCLUDE_FROM_ALL TRUE)
-    target_link_libraries(ivplugin-bench PRIVATE imageplugin_runtime)
-endif()

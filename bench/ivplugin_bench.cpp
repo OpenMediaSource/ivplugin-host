@@ -33,7 +33,6 @@
 #include "imageplugin/host.h"
 #include "imageplugin/types.h"
 #include "imageplugin_client.h"
-#include "plugin_wire_ext.h"
 
 #include <chrono>
 #include <cstdio>

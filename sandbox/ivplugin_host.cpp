@@ -6,7 +6,7 @@
 //
 // stdin/stdout are reserved for the protocol; logs go to stderr.
 //
-// Transfer strategy (see plugin_wire_ext.h): the INVOKE body is consumed
+// Transfer strategy (see <imageplugin/wire_ext.h>): the INVOKE body is consumed
 // incrementally - descriptors and config first, then each payload region is
 // read straight into a reusable arena that is handed to the plugin as
 // IvpBuffer::data. Output descriptors flagged IVP_BUFFER_FLAG_OMIT_DATA arrive
@@ -20,7 +20,7 @@
 
 #include "imageplugin/plugin.h"
 #include "imageplugin/process.h"
-#include "plugin_wire_ext.h"
+#include <imageplugin/wire_ext.h>
 
 #include <atomic>
 #include <cstdio>
@@ -613,7 +613,7 @@ int main(int argc, char** argv)
     ack.max_payload_bytes = maxPayload;
     ack.capabilities = info != nullptr ? info->capabilities : 0;
     // Tells the host that output buffers need no bytes on the wire (see
-    // plugin_wire_ext.h); a host that predates it simply ignores the bit.
+    // <imageplugin/wire_ext.h>); a host that predates it simply ignores the bit.
     ack.flags = IVP_ACK_FLAG_STREAM_OUTPUTS;
 #ifdef _WIN32
     // Arena support is compile-time on Windows (section mapping). Advertising

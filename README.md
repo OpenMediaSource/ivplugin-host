@@ -31,11 +31,12 @@ plugin cannot take the application down with it.
 sandbox/ivplugin_host.cpp      ivplugin-host executable
 bench/ivplugin_bench.cpp       ivplugin-bench executable (EXCLUDE_FROM_ALL)
 image-plugin-sdk/              submodule: wire protocol + plugin ABI + host API
-third_party/ivplugin-client/   submodule: plugin_wire_ext.h and the client library
 ```
 
-`plugin_wire_ext.h` is owned by `ivplugin-client` and included from there, so the
-sandbox and the client share exactly one definition of every extension bit.
+There is no client checkout here. The sandbox compiles against the SDK alone:
+the negotiated transport bits live in `<imageplugin/wire_ext.h>`, so neither half
+of the pair needs the other repository to build. Only the benchmark links the
+client runtime, and only when it is explicitly pointed at one.
 
 Targets:
 
@@ -70,13 +71,13 @@ Options:
 | `IVPLUGIN_BUILD_SANDBOX` | `ON` | Build `ivplugin-host` |
 | `IVPLUGIN_BUILD_BENCH` | `ON` | Declare `ivplugin-bench` (still `EXCLUDE_FROM_ALL`) |
 | `IVPLUGIN_SDK_DIR` | `./image-plugin-sdk` | SDK checkout to compile against |
-| `IVPLUGIN_CLIENT_DIR` | `./third_party/ivplugin-client` | Client checkout: wire extensions + bench dependency |
+| `IVPLUGIN_CLIENT_DIR` | unset | `ivplugin-client` checkout; only the benchmark needs it, and only when `imageplugin_runtime` was not already added by the consumer |
 
 ## Consuming from an application
 
 The application keeps this repository as a submodule, preserves the target
-names, and points both paths at its own checkouts so no submodule is cloned
-twice:
+names, and points the paths at its own checkouts so no submodule is cloned
+twice. `IVPLUGIN_CLIENT_DIR` only matters for `ivplugin-bench`:
 
 ```cmake
 set(IVPLUGIN_SDK_DIR    ${CMAKE_CURRENT_SOURCE_DIR}/plugins/image-plugin-sdk)
@@ -87,8 +88,8 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/plugins/ivplugin-host
 
 ## Wire extensions
 
-`plugin_wire_ext.h` (from ivplugin-client) carries flags that are not in the
-pinned SDK yet. They are negotiated, never assumed:
+`<imageplugin/wire_ext.h>` (SDK 1.1.0) carries the transport refinements. They
+are negotiated, never assumed, and the frame layout is untouched:
 
 | Flag | Direction | Meaning |
 |------|-----------|---------|
@@ -119,6 +120,13 @@ breaking. The frame layout itself is unchanged from `process.h`.
 ./ivplugin-bench --client --op post --post-denoise median --post-sharpen dog
 ```
 
+```bash
+# configure the benchmark with a client checkout to drive
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DIVPLUGIN_CLIENT_DIR=<path-to-ivplugin-client>
+cmake --build build --target ivplugin-bench
+```
+
 Defaults resolve `ivplugin-host` and `plugins/imagegl/imagegl_plugin.dll`
 relative to the benchmark executable; `--sandbox` and `--plugin` override them,
 as do `IMAGEVIEWER_PLUGIN_SANDBOX` / `IMAGEVIEWER_PLUGIN_DLL` for the client path.
@@ -129,9 +137,11 @@ all-zero or unchanged checksum means the pixels did not survive the round trip.
 ## Compatibility rules
 
 - This sandbox and `ivplugin-client` are two halves of one protocol; they are
-  developed together and an application ships a matching pair.
+  developed together and an application ships a matching pair. Neither repository
+  includes the other: both compile against `image-plugin-sdk`.
 - New behaviour is negotiated through `HELLO_ACK.flags`; never bump
-  `IVP_PROTOCOL_VERSION` for an additive change.
+  `IVP_PROTOCOL_VERSION` for an additive change. New bits are added to
+  `<imageplugin/wire_ext.h>` in the SDK.
 - Wire structs are fixed-width, `struct_size`-versioned and append-only.
 - The sandbox reserves stdin/stdout for protocol bytes. Diagnostics go to stderr.
 
