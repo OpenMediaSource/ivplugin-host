@@ -1,0 +1,3 @@
+[submodule "image-plugin-sdk"]
+	path = image-plugin-sdk
+	url = https://github.com/OpenMediaSource/image-plugin-sdk.git

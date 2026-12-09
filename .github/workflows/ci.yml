@@ -1,0 +1,92 @@
+# Build gate for both shipped platforms. The sandbox is a runtime dependency of
+# ImageViewer, so a build break here breaks the application package too.
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+    tags-ignore: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+
+jobs:
+  windows:
+    name: Windows / MSVC x64
+    runs-on: windows-2022
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify submodules are initialized
+        shell: bash
+        run: |
+          if git submodule status --recursive | grep -q '^-'; then
+            echo "::error::Uninitialized submodules detected"
+            git submodule status --recursive
+            exit 1
+          fi
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build sandbox
+        run: cmake --build build --config Release --parallel
+
+      - name: Build benchmark
+        run: cmake --build build --config Release --target ivplugin-bench --parallel
+
+      # No plugin is checked out here, so the sandbox must fail cleanly on a
+      # missing --plugin instead of opening the protocol stream.
+      - name: Smoke test (usage error)
+        shell: pwsh
+        run: |
+          & ./build/Release/ivplugin-host.exe
+          if ($LASTEXITCODE -ne 2) { throw "expected exit code 2, got $LASTEXITCODE" }
+
+  linux:
+    name: Linux / GCC x64
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify submodules are initialized
+        run: |
+          if git submodule status --recursive | grep -q '^-'; then
+            echo "::error::Uninitialized submodules detected"
+            git submodule status --recursive
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake
+
+      - name: Configure
+        run: cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build sandbox
+        run: cmake --build build --parallel
+
+      - name: Build benchmark
+        run: cmake --build build --target ivplugin-bench --parallel
+
+      - name: Smoke test (usage error)
+        run: |
+          set +e
+          ./build/ivplugin-host
+          code=$?
+          set -e
+          test "$code" -eq 2

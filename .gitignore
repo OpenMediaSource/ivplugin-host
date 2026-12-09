@@ -1,0 +1,7 @@
+build/
+build-*/
+out/
+.vs/
+*.user
+*.suo
+app_debug.log
