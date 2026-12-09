@@ -37,9 +37,11 @@ option(IVPLUGIN_BUILD_SANDBOX "Build the ivplugin-host sandbox executable" ON)
 option(IVPLUGIN_BUILD_BENCH "Build the ivplugin-bench diagnostic tool" ON)
 
 # Overridden by ImageViewer so the two trees never carry two header copies of the
-# same ABI.
-set(IVPLUGIN_SDK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/image-plugin-sdk CACHE PATH
-    "Path to an image-plugin-sdk checkout")
+# same ABI. A plain variable, not a cache entry: a consumer that already set it
+# in its own scope keeps its path, and -DIVPLUGIN_SDK_DIR=... still works.
+if(NOT DEFINED IVPLUGIN_SDK_DIR)
+    set(IVPLUGIN_SDK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/image-plugin-sdk)
+endif()
 
 if(NOT EXISTS "${IVPLUGIN_SDK_DIR}/CMakeLists.txt")
     message(FATAL_ERROR
