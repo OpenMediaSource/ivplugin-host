@@ -46,6 +46,11 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#elif defined(__APPLE__)
+#  include <climits>
+#  include <cstdint>
+#  include <mach-o/dyld.h>
+#  include <stdlib.h>
 #else
 #  include <unistd.h>
 #endif
@@ -58,6 +63,21 @@ namespace
         char buffer[MAX_PATH] = {};
         DWORD length = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
         std::string path(buffer, length);
+#elif defined(__APPLE__)
+        uint32_t size = 0;
+        _NSGetExecutablePath(nullptr, &size);
+        std::vector<char> raw(size > 0 ? size : PATH_MAX);
+        std::string path;
+        if (size > 0 &&
+            _NSGetExecutablePath(raw.data(), &size) == 0 &&
+            raw[0] != '\0')
+        {
+            char resolved[PATH_MAX] = {};
+            if (realpath(raw.data(), resolved) != nullptr)
+                path = resolved;
+            else
+                path = raw.data();
+        }
 #else
         char buffer[4096] = {};
         ssize_t length = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
@@ -499,9 +519,19 @@ namespace
 int main(int argc, char** argv)
 {
     std::string exeDir = ExecutableDir();
+#ifdef _WIN32
     std::string sandbox = Join(exeDir, "ivplugin-host.exe");
     std::string plugin = Join(Join(exeDir, "plugins/imagegl"),
         "imagegl_plugin.dll");
+#elif defined(__APPLE__)
+    std::string sandbox = Join(exeDir, "ivplugin-host");
+    std::string plugin = Join(Join(exeDir, "plugins/imagegl"),
+        "libimagegl_plugin.dylib");
+#else
+    std::string sandbox = Join(exeDir, "ivplugin-host");
+    std::string plugin = Join(Join(exeDir, "plugins/imagegl"),
+        "libimagegl_plugin.so");
+#endif
     int srcW = 1920;
     int srcH = 1080;
     int factor = 2;

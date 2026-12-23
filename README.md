@@ -13,7 +13,7 @@ repository; the GPU plugin implementation lives in `imagegl-plugin`.
 ```text
 +------------------+   frames over stdin/stdout   +----------------+   C ABI   +-------------+
 | application      | <--------------------------> | ivplugin-host  | <-------> | plugin.dll  |
-| (ivplugin-client)|                              | (this repo)    |           | (.so/.dll)  |
+| (ivplugin-client)|                              | (this repo)    |           | (.so/.dylib/.dll) |
 +------------------+                              +----------------+           +-------------+
 ```
 
@@ -50,10 +50,11 @@ Targets:
 ```bash
 git submodule update --init --recursive
 
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DIVPLUGIN_BUILD_BENCH=OFF
 cmake --build build --config Release
 
-# diagnostic tool, not built by default
+# diagnostic tool, not built by default; needs a client checkout or consumer target
+cmake -S . -B build -DIVPLUGIN_BUILD_BENCH=ON -DIVPLUGIN_CLIENT_DIR=<path-to-ivplugin-client>
 cmake --build build --config Release --target ivplugin-bench
 ```
 
@@ -127,9 +128,13 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --target ivplugin-bench
 ```
 
-Defaults resolve `ivplugin-host` and `plugins/imagegl/imagegl_plugin.dll`
-relative to the benchmark executable; `--sandbox` and `--plugin` override them,
-as do `IMAGEVIEWER_PLUGIN_SANDBOX` / `IMAGEVIEWER_PLUGIN_DLL` for the client path.
+Defaults resolve `ivplugin-host` (`ivplugin-host.exe` on Windows) and
+`plugins/imagegl/imagegl_plugin.dll` (Linux `libimagegl_plugin.so`, macOS
+`libimagegl_plugin.dylib`) relative to the benchmark executable; `--sandbox` and
+`--plugin` override them, as do `IMAGEVIEWER_PLUGIN_SANDBOX` /
+`IMAGEVIEWER_PLUGIN_DLL` for the client path. On macOS an ImageViewer `.app`
+looks for plugins beside the bundle (`<app-parent>/plugins/`) instead of inside
+`Contents/MacOS`, while the sandbox stays in `Contents/MacOS`.
 
 The checksum on every line is a sanity check, not a pixel-exact assertion: an
 all-zero or unchanged checksum means the pixels did not survive the round trip.

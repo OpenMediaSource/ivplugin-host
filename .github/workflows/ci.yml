@@ -1,4 +1,4 @@
-# Build gate for both shipped platforms. The sandbox is a runtime dependency of
+# Build gate for all shipped platforms. The sandbox is a runtime dependency of
 # ImageViewer, so a build break here breaks the application package too.
 name: CI
 
@@ -35,8 +35,14 @@ jobs:
             exit 1
           fi
 
+      - name: Checkout ivplugin-client (benchmark)
+        uses: actions/checkout@v4
+        with:
+          repository: OpenMediaSource/ivplugin-client
+          path: ivplugin-client
+
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DIVPLUGIN_BUILD_BENCH=ON -DIVPLUGIN_CLIENT_DIR="${{ github.workspace }}/ivplugin-client"
 
       - name: Build sandbox
         run: cmake --build build --config Release --parallel
@@ -74,8 +80,54 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake
 
+      - name: Checkout ivplugin-client (benchmark)
+        uses: actions/checkout@v4
+        with:
+          repository: OpenMediaSource/ivplugin-client
+          path: ivplugin-client
+
       - name: Configure
-        run: cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DIVPLUGIN_BUILD_BENCH=ON -DIVPLUGIN_CLIENT_DIR="${{ github.workspace }}/ivplugin-client"
+
+      - name: Build sandbox
+        run: cmake --build build --parallel
+
+      - name: Build benchmark
+        run: cmake --build build --target ivplugin-bench --parallel
+
+      - name: Smoke test (usage error)
+        run: |
+          set +e
+          ./build/ivplugin-host
+          code=$?
+          set -e
+          test "$code" -eq 2
+
+  macos:
+    name: macOS / Clang
+    runs-on: macos-15
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify submodules are initialized
+        run: |
+          if git submodule status --recursive | grep -q '^-'; then
+            echo "::error::Uninitialized submodules detected"
+            git submodule status --recursive
+            exit 1
+          fi
+
+      - name: Checkout ivplugin-client (benchmark)
+        uses: actions/checkout@v4
+        with:
+          repository: OpenMediaSource/ivplugin-client
+          path: ivplugin-client
+
+      - name: Configure
+        run: cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DIVPLUGIN_BUILD_BENCH=ON -DIVPLUGIN_CLIENT_DIR="${{ github.workspace }}/ivplugin-client"
 
       - name: Build sandbox
         run: cmake --build build --parallel
