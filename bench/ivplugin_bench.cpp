@@ -14,6 +14,14 @@
 //   ivplugin-bench --client --op deblur [--deblur-mode original|dog]
 //   ivplugin-bench --client --op post [--post-denoise off|mean|median|mode]
 //                                      [--post-sharpen off|original|dog]
+//   ivplugin-bench --client --op ai-superres [--model ID] [--tile N]
+//   ivplugin-bench --client --op ai-denoise  [--tile N] [--halo N]
+//                                            [--models DIR] [--iters N]
+//
+// --op ai-* needs the imageai plugin (and its ONNX Runtime) next to this
+// executable and defaults to a 256x192 source, because the inference runs on the
+// CPU. The tile geometry comes from the model manifest unless --tile / --halo
+// override it; --models DIR points IMAGEAI_MODELS_DIR at another model folder.
 //
 // --arena places the source and target planes in the shared arena, which is the
 // zero-copy path the app itself uses: the pixels are written once locally and
@@ -29,11 +37,13 @@
 // Defaults resolve the sandbox and the plugin next to this executable, the same
 // way ImagePluginClient does.
 
+#include "imageplugin/ai.h"
 #include "imageplugin/configs.h"
 #include "imageplugin/host.h"
 #include "imageplugin/types.h"
 #include "imageplugin_client.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -514,6 +524,260 @@ namespace
         client.Shutdown();
         return failures == 0 ? 0 : 4;
     }
+
+    // AI super-resolution / denoise through the client API. The plugin runs one
+    // padded tile per invoke and never loops, so the loop lives here exactly the
+    // way ai_job drives it inside the app. The run does the whole image in one
+    // call as the reference, then the same image tile by tile, and exits non-zero
+    // when the two differ by a single byte: with a deterministic model that is a
+    // direct test of the caller's halo/stride arithmetic rather than a quality
+    // judgement. The first call also pays for the inference session, which is why
+    // the reference is timed separately.
+    int RunClientAi(int width, int height, int iters, bool denoise,
+        const std::string& modelId, int tileOverride, int haloOverride)
+    {
+        using namespace Application::Plugins;
+
+        ImagePluginClient& client = GetImagePluginClient();
+        if (!client.Initialize())
+        {
+            std::fprintf(stderr, "ivplugin-bench: %s\n",
+                client.LastError().c_str());
+            return 3;
+        }
+        const uint32_t opcode = denoise ? IVP_OP_AI_DENOISE : IVP_OP_AI_SUPERRES;
+        const char* opName = denoise ? "ai denoise" : "ai superres";
+        if (!client.HasOp(opcode))
+        {
+            std::fprintf(stderr,
+                "ivplugin-bench: opcode %u not advertised (caps 0x%08x); the "
+                "imageai plugin and its ONNX Runtime must sit next to this "
+                "executable\n", static_cast<unsigned>(opcode),
+                client.Capabilities());
+            client.Shutdown();
+            return 2;
+        }
+        if (!client.HasOp(IVP_OP_QUERY_MODELS))
+        {
+            std::fprintf(stderr,
+                "ivplugin-bench: the plugin does not answer %u, so the tile "
+                "geometry cannot follow the model manifest\n",
+                static_cast<unsigned>(IVP_OP_QUERY_MODELS));
+            client.Shutdown();
+            return 2;
+        }
+
+        std::vector<AiModelInfo> models;
+        std::string error;
+        if (!client.QueryAiModels(models, error, opcode, true))
+        {
+            std::fprintf(stderr, "ivplugin-bench: model query failed: %s\n",
+                error.c_str());
+            client.Shutdown();
+            return 4;
+        }
+        std::printf("models   : %u row(s) for opcode %u\n",
+            static_cast<unsigned>(models.size()),
+            static_cast<unsigned>(opcode));
+        for (const AiModelInfo& m : models)
+        {
+            std::string note;
+            if (!m.installed)
+                note += " (weights missing)";
+            if (!m.usable)
+                note += " unusable: " + m.reason;
+            std::printf("  %-20s scale=%d tile=%u halo=%u vram=%llu%s\n",
+                m.id.c_str(), m.scale, m.tileSize, m.overlap,
+                static_cast<unsigned long long>(m.vramBytes), note.c_str());
+        }
+
+        const AiModelInfo* chosen = nullptr;
+        for (const AiModelInfo& m : models)
+        {
+            if (!m.usable || (!modelId.empty() && m.id != modelId))
+                continue;
+            chosen = &m;
+            break;
+        }
+        if (chosen == nullptr)
+        {
+            std::fprintf(stderr, "ivplugin-bench: no usable model%s%s\n",
+                modelId.empty() ? "" : " with id ", modelId.c_str());
+            client.Shutdown();
+            return 2;
+        }
+
+        const int scale = denoise ? 1 : (chosen->scale > 0 ? chosen->scale : 2);
+        int tile = tileOverride > 0 ? tileOverride
+            : (chosen->tileSize > 0 ? static_cast<int>(chosen->tileSize) : 256);
+        if (tile > width)
+            tile = width;
+        if (tile < 1)
+            tile = 1;
+        int halo = haloOverride >= 0 ? haloOverride
+            : static_cast<int>(chosen->overlap);
+        if (halo < 0)
+            halo = 0;
+        if (halo > tile / 2)
+            halo = tile / 2;
+
+        const int dstW = width * scale;
+        const int dstH = height * scale;
+        const size_t srcBytes = static_cast<size_t>(width) * height * 4;
+        std::vector<unsigned char> src(srcBytes);
+        FillPattern(src.data(), width, height);
+        std::vector<unsigned char> whole(dstW * static_cast<size_t>(dstH) * 4, 0);
+        std::vector<unsigned char> tiled(whole.size(), 0);
+
+        std::printf("job      : %dx%d -> %dx%d RGBA8 %s, model %s\n", width,
+            height, dstW, dstH, opName, chosen->id.c_str());
+        std::printf("plan     : tile %d, halo %d%s, passes %d\n", tile, halo,
+            (tileOverride > 0 || haloOverride >= 0) ? " (overridden)" : "",
+            iters);
+        std::printf("transfer : client API, ordinary memory (one tile per call)\n");
+
+        AiParams wholeParams;
+        wholeParams.modelId = chosen->id;
+        wholeParams.scale = denoise ? 0 : scale;
+        // No padding for the whole image either: same contract as the tiles.
+        wholeParams.overlap = -1;
+        const double tRef0 = NowMs();
+        const bool wholeOk = denoise
+            ? client.AiDenoise(src.data(), width, height, whole.data(),
+                wholeParams, error)
+            : client.AiSuperres(src.data(), width, height, whole.data(), dstW,
+                dstH, wholeParams, error);
+        const double tRef1 = NowMs();
+        if (!wholeOk)
+        {
+            std::fprintf(stderr, "ivplugin-bench: whole-image call failed: %s\n",
+                error.c_str());
+            client.Shutdown();
+            return 4;
+        }
+        std::printf("reference: %8.2f ms  %dx%d in one invoke  checksum=%llu\n",
+            tRef1 - tRef0, dstW, dstH,
+            static_cast<unsigned long long>(
+                SampleChecksum(whole.data(), whole.size())));
+
+        int failures = 0;
+        int mismatches = 0;
+        for (int pass = 0; pass < iters && failures == 0; ++pass)
+        {
+            std::fill(tiled.begin(), tiled.end(), 0);
+            int tiles = 0;
+            double sum = 0.0;
+            double worst = 0.0;
+            const double t0 = NowMs();
+            for (int ty = 0; ty < height && failures == 0; ty += tile)
+            {
+                const int th = std::min(tile, height - ty);
+                for (int tx = 0; tx < width; tx += tile)
+                {
+                    const int tw = std::min(tile, width - tx);
+                    // The tile is extended by the halo on every side that has
+                    // pixels; the model sees a rectangle, not a region.
+                    const int hx = std::max(0, tx - halo);
+                    const int hy = std::max(0, ty - halo);
+                    const int hw = std::min(width, tx + tw + halo) - hx;
+                    const int hh = std::min(height, ty + th + halo) - hy;
+
+                    std::vector<unsigned char> in(
+                        static_cast<size_t>(hw) * hh * 4);
+                    for (int y = 0; y < hh; ++y)
+                        std::memcpy(in.data() + static_cast<size_t>(y) * hw * 4,
+                            src.data() + (static_cast<size_t>(hy + y) * width + hx) * 4,
+                            static_cast<size_t>(hw) * 4);
+
+                    const int outW = hw * scale;
+                    const int outH = hh * scale;
+                    std::vector<unsigned char> out(
+                        static_cast<size_t>(outW) * outH * 4, 0);
+
+                    AiParams params;
+                    params.modelId = chosen->id;
+                    params.scale = denoise ? 0 : scale;
+                    // -1: the halo above is cut from real pixels, so the plugin
+                    // must not pad again. That is the contract ai_job follows.
+                    params.overlap = -1;
+
+                    const double c0 = NowMs();
+                    const bool ok = denoise
+                        ? client.AiDenoise(in.data(), hw, hh, out.data(),
+                            params, error)
+                        : client.AiSuperres(in.data(), hw, hh, out.data(), outW,
+                            outH, params, error);
+                    const double ms = NowMs() - c0;
+                    if (!ok)
+                    {
+                        std::fprintf(stderr,
+                            "ivplugin-bench: tile (%d,%d) failed: %s\n", tx, ty,
+                            error.c_str());
+                        ++failures;
+                        break;
+                    }
+                    ++tiles;
+                    sum += ms;
+                    if (ms > worst)
+                        worst = ms;
+
+                    // Only the interior is copied back: the halo is padding the
+                    // model was allowed to see, never part of the result. The
+                    // destination is where the tile *starts* in the image, the
+                    // source is where its interior starts inside the tile.
+                    const int srcX = (tx - hx) * scale;
+                    const int srcY = (ty - hy) * scale;
+                    const int dstX = tx * scale;
+                    const int dstY = ty * scale;
+                    for (int y = 0; y < th * scale; ++y)
+                        std::memcpy(
+                            tiled.data() +
+                                (static_cast<size_t>(dstY + y) * dstW + dstX) * 4,
+                            out.data() +
+                                (static_cast<size_t>(srcY + y) * outW + srcX) * 4,
+                            static_cast<size_t>(tw * scale) * 4);
+                }
+            }
+            if (failures != 0)
+                break;
+
+            const double passMs = NowMs() - t0;
+            std::printf(
+                "pass %2d  : %8.2f ms, %d tile(s), %.2f ms/tile avg, "
+                "%.2f ms worst\n", pass, passMs, tiles,
+                tiles > 0 ? sum / tiles : 0.0, worst);
+
+            size_t diff = 0;
+            size_t firstDiff = 0;
+            for (size_t k = 0; k < whole.size(); ++k)
+            {
+                if (whole[k] == tiled[k])
+                    continue;
+                if (diff == 0)
+                    firstDiff = k;
+                ++diff;
+            }
+            if (diff == 0)
+                std::printf("verify   : tiled == whole image, byte exact "
+                    "(%llu bytes)\n",
+                    static_cast<unsigned long long>(whole.size()));
+            else
+            {
+                std::fprintf(stderr,
+                    "ivplugin-bench: tiled output differs from the whole-image "
+                    "reference in %llu of %llu byte(s), first at %llu\n",
+                    static_cast<unsigned long long>(diff),
+                    static_cast<unsigned long long>(whole.size()),
+                    static_cast<unsigned long long>(firstDiff));
+                ++mismatches;
+            }
+        }
+
+        client.Shutdown();
+        if (failures != 0)
+            return 4;
+        return mismatches == 0 ? 0 : 6;
+    }
 } // namespace
 
 int main(int argc, char** argv)
@@ -545,6 +809,13 @@ int main(int argc, char** argv)
     bool opConvert = false;
     bool opDeblur = false;
     bool opPost = false;
+    bool opAiSuperres = false;
+    bool opAiDenoise = false;
+    bool sizeGiven = false;
+    std::string aiModel;
+    int aiTile = 0;
+    int aiHalo = -1;
+    std::string modelsDir;
     std::string srcFormatName = "rgba8";
     std::string dstFormatName = "rgba8";
     std::string deblurModeName = "original";
@@ -559,9 +830,15 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--sandbox") == 0 && hasNext)
             sandbox = argv[++i];
         else if (std::strcmp(argv[i], "--w") == 0 && hasNext)
+        {
             srcW = std::atoi(argv[++i]);
+            sizeGiven = true;
+        }
         else if (std::strcmp(argv[i], "--h") == 0 && hasNext)
+        {
             srcH = std::atoi(argv[++i]);
+            sizeGiven = true;
+        }
         else if (std::strcmp(argv[i], "--scale") == 0 && hasNext)
             factor = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--iters") == 0 && hasNext)
@@ -584,7 +861,17 @@ int main(int argc, char** argv)
             opConvert = op == "convert";
             opDeblur = op == "deblur";
             opPost = op == "post";
+            opAiSuperres = op == "ai-superres" || op == "ai_superres";
+            opAiDenoise = op == "ai-denoise" || op == "ai_denoise";
         }
+        else if (std::strcmp(argv[i], "--model") == 0 && hasNext)
+            aiModel = argv[++i];
+        else if (std::strcmp(argv[i], "--tile") == 0 && hasNext)
+            aiTile = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--halo") == 0 && hasNext)
+            aiHalo = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--models") == 0 && hasNext)
+            modelsDir = argv[++i];
         else if (std::strcmp(argv[i], "--src-format") == 0 && hasNext)
             srcFormatName = argv[++i];
         else if (std::strcmp(argv[i], "--dst-format") == 0 && hasNext)
@@ -595,6 +882,18 @@ int main(int argc, char** argv)
             postDenoiseName = argv[++i];
         else if (std::strcmp(argv[i], "--post-sharpen") == 0 && hasNext)
             postSharpenName = argv[++i];
+    }
+
+    // The plugin resolves its model directory inside the sandbox, which inherits
+    // this process' environment, so pointing the variable here is enough.
+    if (!modelsDir.empty())
+    {
+#ifdef _WIN32
+        _putenv_s("IMAGEAI_MODELS_DIR", modelsDir.c_str());
+#else
+        setenv("IMAGEAI_MODELS_DIR", modelsDir.c_str(), 1);
+#endif
+        std::printf("models   : IMAGEAI_MODELS_DIR=%s\n", modelsDir.c_str());
     }
 
     FormatSpec srcSpec;
@@ -635,10 +934,20 @@ int main(int argc, char** argv)
             "ivplugin-bench: --pad/--padout only apply to the streaming path\n");
         return 2;
     }
-    // Deblur and the post chain are client-only on purpose: they exist in the
-    // plugin, not in the raw host call shape the older paths exercise.
-    if (opDeblur || opPost)
+    // Deblur, the post chain and the AI ops are client-only on purpose: they
+    // exist in the plugin, not in the raw host call shape the older paths
+    // exercise.
+    if (opDeblur || opPost || opAiSuperres || opAiDenoise)
         useClient = true;
+    if (useClient && (opAiSuperres || opAiDenoise))
+    {
+        // A whole-image inference on the CPU is not what this scenario measures,
+        // so it defaults to a small source instead of the 1080p of the GPU paths.
+        const int aiW = sizeGiven ? srcW : 256;
+        const int aiH = sizeGiven ? srcH : 192;
+        return RunClientAi(aiW, aiH, iters, opAiDenoise, aiModel, aiTile,
+            aiHalo);
+    }
     if (useClient && (opDeblur || opPost))
     {
         bool deblurOk = true;
